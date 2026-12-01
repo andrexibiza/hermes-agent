@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from collections import defaultdict
 from contextlib import nullcontext, suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
@@ -1196,6 +1197,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     # A reply needing more messages goes out as one .md file (#152012; the #86581 flood was 31 messages).
     # If that upload fails the reply is still sent in full, paced by discord.py's rate-limit buckets.
     MAX_SPLIT_MESSAGES = 8
+    # Bookkeeping cap for send_or_update_status() (same value as the Telegram/Slack adapters).
+    _STATUS_MESSAGE_IDS_MAX = 2000
 
     # Voice auto-disconnect after N idle seconds (discord.voice_channel_inactivity_timeout_seconds; 0 off).
     VOICE_TIMEOUT = 300
@@ -1311,6 +1314,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         # Telegram #58563 fix.
         self._last_overflow_preview: dict[tuple, str] = {}
         self._warned_fail_closed_default = False
+        # send_or_update_status() bookkeeping: {(target_id, status_key) -> bot message_id} so repeat
+        # status callbacks edit one bubble in place instead of appending (issue #134288, cf. #30045).
+        self._status_message_ids: dict[tuple, str] = {}
+        # Forum parent sends create a thread; retain that actual edit destination with the cached ID.
+        self._status_message_targets: dict[tuple, str] = {}
+        # A lock survives only while one status update is running or queued for this destination.
+        self._status_message_locks: weakref.WeakValueDictionary[tuple, asyncio.Lock] = weakref.WeakValueDictionary()
 
     def _config_value(self, key: str, default: Any, *, env_key: Optional[str] = None) -> Any:
         """Resolve a liveness value from profile config, legacy env, or default."""
@@ -3246,6 +3256,56 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error("[%s] Failed to edit Discord message %s: %s", self.name, message_id, e, exc_info=True)
             return SendResult(success=False, error=str(e))
+
+    async def send_or_update_status(
+        self, chat_id: str, status_key: str, content: str, *,
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Send a status message, or edit the previous one with the same destination and status key; if the
+        edit fails (deleted, too old, …) the cached id is dropped and a fresh message is sent.
+
+        Issue #134288: the session-turn-lease wait loop posts a visible status every ~15s; without this
+        method the gateway's ``_send_or_update_status_coro`` fell back to ``send()`` and appended a fresh
+        bubble each tick, flooding the channel (same class of spam Telegram fixed in #30045 and Slack
+        mirrored). The first call sends and remembers the message id; subsequent calls with the same key
+        edit that message in place.
+        """
+        # The same parent channel can hold multiple active threads. Cache by the destination that
+        # send() actually uses so one thread never tries to edit another thread's message id.
+        target_id = str((metadata or {}).get("thread_id") or chat_id)
+        key = (target_id, str(status_key))
+        lock = self._status_message_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._status_message_locks[key] = lock
+        async with lock:
+            cached_id = self._status_message_ids.get(key)
+            if cached_id is not None:
+                edit_target = self._status_message_targets.get(key, target_id)
+                result = await self.edit_message(edit_target, cached_id, content, finalize=False, metadata=metadata)
+                if result.success:
+                    # A different destination may evict this entry while the edit awaits.
+                    if result.message_id and self._status_message_ids.get(key) == cached_id:
+                        self._status_message_ids[key] = str(result.message_id)
+                    return result
+                # A failed edit cannot remove an id replaced during the await.
+                if self._status_message_ids.get(key) == cached_id:
+                    self._status_message_ids.pop(key, None)
+                    self._status_message_targets.pop(key, None)
+            result = await self.send(chat_id, content, metadata=metadata)
+            if result.success and result.message_id:
+                if len(self._status_message_ids) >= self._STATUS_MESSAGE_IDS_MAX:
+                    # FIFO trim: drop the oldest half to bound memory (mirrors the Telegram/Slack adapters).
+                    for stale in list(self._status_message_ids)[: self._STATUS_MESSAGE_IDS_MAX // 2]:
+                        self._status_message_ids.pop(stale, None)
+                        self._status_message_targets.pop(stale, None)
+                self._status_message_ids[key] = str(result.message_id)
+                response = result.raw_response if isinstance(result.raw_response, dict) else {}
+                forum_thread_id = response.get("thread_id")
+                if forum_thread_id:
+                    self._status_message_targets[key] = str(forum_thread_id)
+                else:
+                    self._status_message_targets.pop(key, None)
+            return result
 
     @staticmethod
     def _is_reply_reference_rejected(err: Exception) -> bool:
